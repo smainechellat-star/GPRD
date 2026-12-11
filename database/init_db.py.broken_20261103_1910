@@ -1,0 +1,358 @@
+"""
+GPRD - Database initialization.
+
+Creates the SQLite database, all registered SQLAlchemy tables,
+and applies safe, non-destructive migrations for existing databases.
+"""
+
+import sqlite3
+from pathlib import Path
+
+from sqlalchemy import inspect, text
+from sqlalchemy.exc import SQLAlchemyError
+
+from database.base import Base
+from database import models  # noqa: F401
+
+from database.session import engine
+from config.paths import paths, ensure_directories
+
+from core.exceptions import DatabaseInitializationError
+from loguru import logger
+from services.search_index import create_fts_index, rebuild_if_stale
+
+
+REQUIRED_TABLES = [
+    "projects",
+    "samples",
+    "petrographic_image_sets",
+    "petrographic_images",
+    "bibliographic_references",
+    "reference_pages",
+    "knowledge_chunks",
+]
+
+REQUIRED_COLUMNS = {
+    "petrographic_images": [
+        "microns_per_pixel",
+        "calibration_reference_px",
+    ],
+}
+
+
+# =========================================================
+# Column migrations (idempotent ALTER TABLE ADD COLUMN)
+# =========================================================
+
+def _column_exists(connection, table: str, column: str) -> bool:
+    result = connection.execute(text(f"PRAGMA table_info({table})"))
+    return any(row[1] == column for row in result)
+
+
+def _apply_column_migrations() -> list[str]:
+    added: list[str] = []
+    with engine.begin() as connection:
+        for table, columns in REQUIRED_COLUMNS.items():
+            for column in columns:
+                if not _column_exists(connection, table, column):
+                    connection.execute(
+                        text(
+                            f"ALTER TABLE {table} "
+                            f"ADD COLUMN {column} REAL"
+                        )
+                    )
+                    added.append(f"{table}.{column}")
+                    logger.info(
+                        f"Migration: added column {table}.{column}"
+                    )
+    if not added:
+        logger.info("Migrations (columns): nothing to add, schema up to date.")
+    return added
+
+
+# =========================================================
+# Language CHECK relaxation (SQLite table rebuild)
+# =========================================================
+
+def _migrate_language_check_to_range() -> bool:
+    """
+    Rebuild bibliographic_references to drop the old
+    'language IN (six fixed codes)' constraint and replace it
+    with a permissive length range (2-16 chars).
+
+    Uses the standard SQLite table-rebuild procedure:
+        1. read old CREATE TABLE SQL from sqlite_master
+        2. build new SQL with the relaxed constraint and length
+        3. PRAGMA foreign_keys = OFF (must be outside a transaction)
+        4. BEGIN; create new table; copy rows; drop old; rename; recreate indexes
+        5. verify row count and foreign-key integrity
+        6. COMMIT; PRAGMA foreign_keys = ON
+
+    Returns True if a migration actually ran, False if already up to date.
+    """
+    db_path = str(paths.database_file)
+    if not Path(db_path).exists():
+        logger.info("Migrations (language): database not found, skipping.")
+        return False
+
+    conn = sqlite3.connect(db_path)
+    try:
+        cur = conn.cursor()
+
+        row = cur.execute(
+            "SELECT sql FROM sqlite_master "
+            "WHERE type='table' AND name='bibliographic_references'"
+        ).fetchone()
+
+        if not row or not row[0]:
+            logger.info(
+                "Migrations (language): bibliographic_references "
+                "does not exist yet, nothing to migrate."
+            )
+            return False
+
+        old_sql: str = row[0]
+
+        # Already migrated?
+        if "ck_reference_language_range" in old_sql:
+            logger.info(
+                "Migrations (language): already up to date."
+            )
+            return False
+
+        # Are we looking at the expected old schema?
+        if (
+            "ck_reference_language" not in old_sql
+            and "IN ('en', 'fr', 'de', 'es', 'ar', 'other')" not in old_sql
+        ):
+            logger.warning(
+                "Migrations (language): unexpected schema on "
+                "bibliographic_references; skipping to avoid damage."
+            )
+            return False
+
+        # Build the new CREATE TABLE SQL from the old one.
+        new_sql = old_sql
+        new_sql = new_sql.replace("VARCHAR(8)", "VARCHAR(16)")
+        new_sql = new_sql.replace(
+            "CONSTRAINT ck_reference_language "
+            "CHECK (language IN ('en', 'fr', 'de', 'es', 'ar', 'other'))",
+            "CONSTRAINT ck_reference_language_range "
+            "CHECK (length(language) >= 2 AND length(language) <= 16)",
+        )
+
+        if new_sql == old_sql:
+            raise RuntimeError(
+                "Migration SQL unchanged — the expected old "
+                "constraint was not found in the CREATE TABLE statement. "
+                "Aborting to avoid data loss."
+            )
+
+        new_sql_table = new_sql.replace(
+            "CREATE TABLE bibliographic_references",
+            "CREATE TABLE bibliographic_references_new",
+            1,
+        )
+        if new_sql_table == new_sql:
+            raise RuntimeError(
+                "Could not rename table in CREATE TABLE statement."
+            )
+
+        # Capture indexes to recreate them after the rebuild.
+        index_rows = cur.execute(
+            "SELECT name, sql FROM sqlite_master "
+            "WHERE type='index' AND tbl_name='bibliographic_references' "
+            "AND sql IS NOT NULL"
+        ).fetchall()
+
+        count_before = cur.execute(
+            "SELECT COUNT(*) FROM bibliographic_references"
+        ).fetchone()[0]
+
+        # --- Migration ---
+        cur.execute("PRAGMA foreign_keys=OFF")
+        try:
+            cur.execute("BEGIN")
+
+            cur.execute(new_sql_table)
+
+            cur.execute(
+                "INSERT INTO bibliographic_references_new "
+                "SELECT * FROM bibliographic_references"
+            )
+
+            count_after = cur.execute(
+                "SELECT COUNT(*) FROM bibliographic_references_new"
+            ).fetchone()[0]
+            if count_after != count_before:
+                raise RuntimeError(
+                    f"Row count mismatch during migration: "
+                    f"{count_before} -> {count_after}. Rolling back."
+                )
+
+            cur.execute("DROP TABLE bibliographic_references")
+            cur.execute(
+                "ALTER TABLE bibliographic_references_new "
+                "RENAME TO bibliographic_references"
+            )
+
+            for _idx_name, idx_sql in index_rows:
+                cur.execute(idx_sql)
+
+            # Integrity check while still inside the transaction.
+            fk_problems = cur.execute("PRAGMA foreign_key_check").fetchall()
+            if fk_problems:
+                raise RuntimeError(
+                    f"Foreign-key integrity check failed: {fk_problems}"
+                )
+
+            cur.execute("COMMIT")
+        except Exception:
+            try:
+                cur.execute("ROLLBACK")
+            except Exception:
+                pass
+            raise
+        finally:
+            cur.execute("PRAGMA foreign_keys=ON")
+
+        logger.success(
+            f"Migration: language CHECK relaxed to accept any code "
+            f"(2-16 chars). Preserved {count_before} reference(s)."
+        )
+        return True
+
+    finally:
+        conn.close()
+
+
+# =========================================================
+# Initialization
+# =========================================================
+
+def initialize_database() -> Path:
+    try:
+        ensure_directories(paths)
+        logger.info("Initializing GPRD database...")
+
+                Base.metadata.create_all(bind=engine)
+        _apply_column_migrations()
+        _migrate_language_check_to_range()
+        create_fts_index()
+        rebuild_if_stale()
+
+        logger.success(
+            f"Database initialized successfully: {paths.database_file}"
+        )
+        return paths.database_file
+
+    except (SQLAlchemyError, OSError) as exc:
+        logger.exception("Database initialization failed.")
+        raise DatabaseInitializationError(
+            f"Unable to initialize GPRD database: {exc}"
+        ) from exc
+
+
+# =========================================================
+# Verification
+# =========================================================
+
+def verify_database() -> dict:
+    try:
+        with engine.connect() as connection:
+            connection.execute(text("SELECT 1"))
+
+        inspector = inspect(engine)
+        table_names = inspector.get_table_names()
+
+        present_tables = [t for t in REQUIRED_TABLES if t in table_names]
+        missing_tables = [t for t in REQUIRED_TABLES if t not in table_names]
+
+        column_status: dict[str, dict[str, bool]] = {}
+        missing_columns: list[str] = []
+        for table, cols in REQUIRED_COLUMNS.items():
+            if table not in table_names:
+                column_status[table] = {c: False for c in cols}
+                missing_columns.extend(f"{table}.{c}" for c in cols)
+                continue
+            existing = {col["name"] for col in inspector.get_columns(table)}
+            status = {c: (c in existing) for c in cols}
+            column_status[table] = status
+            for c, present in status.items():
+                if not present:
+                    missing_columns.append(f"{table}.{c}")
+
+        try:
+            fts_tables = set(inspector.get_table_names())  # includes virtual tables
+            fts_present = "knowledge_chunks_fts" in fts_tables
+        except Exception:
+            fts_present = False
+
+        result = {
+            "connected": True,
+            "database_file": str(paths.database_file),
+            "exists": paths.database_file.exists(),
+            "tables": table_names,
+            "required_tables": list(REQUIRED_TABLES),
+            "present_required": present_tables,
+            "missing_tables": missing_tables,
+            "all_required_present": len(missing_tables) == 0,
+            "column_status": column_status,
+            "missing_columns": missing_columns,
+            "all_columns_present": len(missing_columns) == 0,
+            "fts5_enabled": fts_present,
+        }
+
+        logger.info(f"Database verification: {result}")
+        return result
+
+    except SQLAlchemyError as exc:
+        logger.exception("Database verification failed.")
+        raise DatabaseInitializationError(
+            f"Unable to verify GPRD database: {exc}"
+        ) from exc
+
+
+# =========================================================
+# CLI entry point
+# =========================================================
+
+if __name__ == "__main__":
+
+    database_file = initialize_database()
+
+    print("\nGPRD DATABASE INITIALIZATION")
+    print(f"FTS5 search index: {'ENABLED' if result.get('fts5_enabled') else 'not available (ilike fallback)'}")
+    print("-" * 40)
+    print(f"Database file: {database_file}")
+
+    result = verify_database()
+
+    print(f"Connection: {'OK' if result['connected'] else 'FAILED'}")
+    print(f"Database exists: {result['exists']}")
+
+    print("Tables:")
+    for table in result["tables"]:
+        print(f"  - {table}")
+
+    print("Required tables check:")
+    for table in result["required_tables"]:
+        status = "OK" if table in result["tables"] else "MISSING"
+        print(f"  - {table}: {status}")
+
+    print("Required columns check:")
+    for table, cols in result["column_status"].items():
+        for column, present in cols.items():
+            status = "OK" if present else "MISSING"
+            print(f"  - {table}.{column}: {status}")
+
+    if result["all_required_present"] and result["all_columns_present"]:
+        print("All required tables and columns present.")
+    else:
+        if result["missing_tables"]:
+            print("Missing tables: " + ", ".join(result["missing_tables"]))
+        if result["missing_columns"]:
+            print("Missing columns: " + ", ".join(result["missing_columns"]))
+
+    print("-" * 40)
+    print("GPRD database is ready.")
